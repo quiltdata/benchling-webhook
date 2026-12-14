@@ -7,7 +7,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- When the Quilt stack passes `QUILT_STACK_DATABASE`, linked-package and **View Related** searches read its stack-wide package tables in one Athena query, filtered to the package bucket when one is configured, and match metadata keys in the case the manifest writes them, where the per-bucket tables lowercase every key. Without `QUILT_STACK_DATABASE`, as in a standalone deployment, the per-bucket tables are searched as before (#437)
+- When the Quilt stack passes `QUILT_STACK_DATABASE`, **View Related**, and the linked-package search when no package bucket is configured, read its stack-wide package tables in one Athena query; with a package bucket, linked packages still come from the bucket's packages view. Without `QUILT_STACK_DATABASE`, as in a standalone deployment, the per-bucket tables are searched as before (#437, #438)
+- Package searches match the configured metadata key in any case: `Experiment_ID` in a package's metadata matches `experiment_id`, a key configured with capitals now finds packages, and pushing a package that writes the key in another case redraws the entries it names (#438)
 
 ## [0.22.4] - 2026-11-06
 

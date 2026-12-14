@@ -25,10 +25,17 @@ Stack-wide package tables:
 - QUILT_STACK_DATABASE environment variable with the Quilt stack's Glue database,
   whose package_revision, package_tag and package_manifest tables hold every
   bucket's packages, each row naming its bucket in ``registry`` (``s3://<bucket>``).
-  When set, every search reads these tables in one query, filtered to the
-  configured bucket if there is one, and metadata keys keep the case the
-  manifest writes. The Quilt stack sets it and grants the integration's role
-  read access; without it the per-bucket tables above are read.
+  When set, related-package searches read these tables in one query, filtered to
+  the configured bucket if there is one, and so does the linked-package search
+  when no bucket is configured. With a bucket, the linked-package search reads
+  {bucket}_packages-view, which reads S3 directly: these tables take a few seconds
+  to take in a push, and a canvas redrawn on that push must show the package.
+  The Quilt stack sets it and grants the integration's role read access; without
+  it the per-bucket tables above are read.
+
+Metadata keys match in any case: the stack-wide tables keep the case the manifest
+writes, so their predicate compares each key lowercased, and the per-bucket tables
+and views lowercase every key, so the configured key is lowercased against them.
 
 RO-Crate linking (v0.20.0+):
 - Callers may also pass an ``array_key`` (the canvas passes ``ELN_ENTRY_KEY``) to
@@ -301,6 +308,9 @@ class PackageQuery:
         The predicate is parenthesized so callers can AND further conditions onto
         it without the OR swallowing them.
 
+        The per-bucket tables and views hold every key lowercased, so the keys
+        are lowercased here: a key configured in any case finds the packages.
+
         Args:
             column: SQL expression holding the metadata JSON string
             key: Metadata key matched as a scalar string
@@ -313,12 +323,54 @@ class PackageQuery:
         """
         self._validate_metadata_key(key)
         literal = self._sql_string_literal(value)
-        predicate = f"json_extract_scalar({column}, '$.{key}') = {literal}"
+        predicate = f"json_extract_scalar({column}, '$.{key.lower()}') = {literal}"
         if array_key:
             self._validate_metadata_key(array_key)
             predicate += (
-                f" OR json_array_contains(json_extract({column}, '$.{array_key}'), {literal})"
-                f" OR json_extract_scalar({column}, '$.{array_key}') = {literal}"
+                f" OR json_array_contains(json_extract({column}, '$.{array_key.lower()}'), {literal})"
+                f" OR json_extract_scalar({column}, '$.{array_key.lower()}') = {literal}"
+            )
+        return f"({predicate})"
+
+    def _stack_metadata_match_predicate(
+        self,
+        column: str,
+        key: str,
+        value: str,
+        array_key: Optional[str] = None,
+    ) -> str:
+        """Build the stack-wide tables' predicate matching package metadata to ``value``.
+
+        Matches as ``_metadata_match_predicate`` does, but compares each metadata
+        key lowercased, because these tables keep the case the manifest writes:
+        ``Experiment_ID`` and ``experiment_id`` both match ``experiment_id``.
+        The metadata is parsed into a map of its top-level keys. Every step is a
+        TRY or TRY_CAST, so metadata that is not a JSON object, or that names a
+        key twice, matches nothing instead of failing the query.
+
+        Args:
+            column: SQL expression holding the metadata JSON string
+            key: Metadata key matched as a scalar string, in any case
+            value: Value to match (escaped here as a SQL string literal)
+            array_key: Optional metadata key matched, in any case, as a list of
+                strings or as a single string
+
+        Returns:
+            Parenthesized SQL boolean expression.
+        """
+        self._validate_metadata_key(key)
+        literal = self._sql_string_literal(value)
+        entries = f"TRY_CAST(TRY(json_parse({column})) AS MAP(VARCHAR, JSON))"
+
+        def values_under(name: str) -> str:
+            return f"map_values(map_filter({entries}, (k, v) -> lower(k) = '{name.lower()}'))"
+
+        predicate = f"any_match({values_under(key)}, v -> json_extract_scalar(v, '$') = {literal})"
+        if array_key:
+            self._validate_metadata_key(array_key)
+            predicate += (
+                f" OR any_match({values_under(array_key)}, v -> json_array_contains(v, {literal})"
+                f" OR json_extract_scalar(v, '$') = {literal})"
             )
         return f"({predicate})"
 
@@ -374,9 +426,10 @@ class PackageQuery:
 
         if self.stack_database:
             return (
-                "AWS access denied while searching for linked packages. Please check the task role's "
-                f"permissions for Athena workgroup '{self.workgroup}' and its Glue and Lake Formation "
-                f"access to stack database '{self.stack_database}'."
+                "AWS access denied while searching for packages. Please check the task role's "
+                f"permissions for Athena workgroup '{self.workgroup}', its Glue and Lake Formation "
+                f"access to stack database '{self.stack_database}' and, where a bucket is configured, "
+                f"its access to Athena database '{self.database}'."
             )
 
         if operation.lower() == "gettables" or "get_tables" in lowered or "glue" in lowered:
@@ -768,13 +821,15 @@ class PackageQuery:
     def _build_stack_unique_query(self, key: str, value: str, array_key: Optional[str] = None) -> str:
         """Each bucket's packages whose latest revision matches, at most _PACKAGES_VIEW_LIMIT a bucket.
 
-        Ranked as the _packages-view search ranks them: packages linked by ``key``
-        ahead of those matched only through ``array_key``, then by name.
+        Read only when no bucket is configured: with one, the search reads its
+        _packages-view. Ranked as the _packages-view search ranks them: packages
+        linked by ``key`` ahead of those matched only through ``array_key``, then
+        by name.
         """
-        predicate = self._metadata_match_predicate("m.metadata", key, value, array_key)
+        predicate = self._stack_metadata_match_predicate("m.metadata", key, value, array_key)
         order_by = "t.pkg_name"
         if array_key:
-            key_match = self._metadata_match_predicate("m.metadata", key, value)
+            key_match = self._stack_metadata_match_predicate("m.metadata", key, value)
             order_by = f"CASE WHEN {key_match} THEN 0 ELSE 1 END, t.pkg_name"
         return f"""
         SELECT registry, pkg_name, top_hash, message, user_meta
@@ -791,7 +846,6 @@ class PackageQuery:
                 ON m.registry = t.registry
                 AND m.top_hash = t.top_hash
             WHERE t.tag_name = 'latest'
-                {self._registry_filter("t.registry")}
                 AND {predicate}
         ) matches
         WHERE match_rank <= {_PACKAGES_VIEW_LIMIT}
@@ -845,7 +899,7 @@ class PackageQuery:
         array_key: Optional[str] = None,
     ) -> str:
         """A bounded newest-first related-package query over the stack-wide tables."""
-        linked = self._metadata_match_predicate("m.metadata", key, value, array_key)
+        linked = self._stack_metadata_match_predicate("m.metadata", key, value, array_key)
         prefix_pattern = self._package_prefix_pattern(prefix)
         own_literal = self._sql_string_literal(own_package_name)
         return f"""
@@ -1261,9 +1315,8 @@ class PackageQuery:
         is given, packages whose ``array_key`` list contains ``value`` also match;
         a package that matches both ways is returned once.
 
-        With a stack database configured, reads the stack-wide package tables
-        instead, in one query, filtered to the configured bucket if there is one.
-        Otherwise, when in bucketless mode (bucket is empty) and an Iceberg
+        In bucketless mode with a stack database configured, reads the stack-wide
+        package tables instead, in one query. Otherwise, when in bucketless mode (bucket is empty) and an Iceberg
         database is configured, uses a single-query Iceberg UNION ALL instead of
         concurrent fanout across _packages-view tables.
 
@@ -1307,20 +1360,22 @@ class PackageQuery:
                 stack_database=self.stack_database or "(not configured)",
             )
 
-            # Stack-wide tables: one query, with or without a bucket
-            if self.stack_database:
-                result = self._find_unique_packages_in_stack(key, value, array_key=array_key, pinned=pinned)
-            # Bucketless with Iceberg: single-query path
-            elif not self.bucket and self.iceberg_database:
-                result = self._find_unique_packages_in_iceberg(key, value, array_key=array_key, pinned=pinned)
-            # Bucketless without Iceberg: concurrent fanout (legacy fallback)
-            elif not self.bucket:
-                result = self._find_unique_packages_in_all_buckets(key, value, array_key=array_key, pinned=pinned)
-            # Specific bucket: direct single-bucket query
-            else:
+            # Specific bucket: its _packages-view, which reads S3 directly, so a
+            # canvas redrawn on a push shows the package the stack-wide tables
+            # take a few seconds to take in
+            if self.bucket:
                 result = self._find_unique_packages_in_bucket(
                     self.bucket, key, value, array_key=array_key, pinned=pinned
                 )
+            # Bucketless with the stack-wide tables: one query
+            elif self.stack_database:
+                result = self._find_unique_packages_in_stack(key, value, array_key=array_key, pinned=pinned)
+            # Bucketless with Iceberg: single-query path
+            elif self.iceberg_database:
+                result = self._find_unique_packages_in_iceberg(key, value, array_key=array_key, pinned=pinned)
+            # Bucketless without Iceberg: concurrent fanout (legacy fallback)
+            else:
+                result = self._find_unique_packages_in_all_buckets(key, value, array_key=array_key, pinned=pinned)
 
             self.logger.info(
                 "Found unique packages",

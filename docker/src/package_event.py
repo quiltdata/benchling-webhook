@@ -88,12 +88,18 @@ def _canvas_target(metadata: Any) -> tuple[str, str] | None:
 
 
 def _linked_display_ids(metadata: Any, package_key: str) -> list[str]:
-    """Return display IDs named by the configured key or ``eln_entry``."""
+    """Return display IDs named by the configured key or ``eln_entry``, in any case.
+
+    Keys compare lowercased, as the package searches compare them, so a package
+    written with ``Experiment_ID`` redraws the entry it names.
+    """
     if not isinstance(metadata, dict):
         return []
+    wanted = {package_key.lower(), ELN_ENTRY_KEY.lower()}
     values = []
-    for key in dict.fromkeys((package_key, ELN_ENTRY_KEY)):
-        value = metadata.get(key)
+    for key, value in metadata.items():
+        if not isinstance(key, str) or key.lower() not in wanted:
+            continue
         candidates = value if isinstance(value, list) else [value]
         for candidate in candidates:
             if isinstance(candidate, str) and candidate and candidate not in values:

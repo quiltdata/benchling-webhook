@@ -632,3 +632,38 @@ def test_linked_redraw_skipped_when_canvas_belongs_to_another_entry(mock_config)
 
     assert result.outcome == RefreshOutcome.SUCCESS
     mock_canvas_manager.return_value.update_canvas.assert_not_called()
+
+
+def test_a_push_redraws_the_entry_named_under_the_key_in_any_case(mock_config):
+    """Keys compare lowercased, as the searches compare them."""
+    mock_config.quilt_database = "athena-db"
+    mock_config.package_key = "experiment_id"
+    benchling_client = canvas_aware_benchling()
+
+    with (
+        patch("src.package_event.PackageFileFetcher") as mock_fetcher_class,
+        patch("src.package_event.PackageQuery") as mock_query_class,
+        patch("src.package_event.CanvasManager") as mock_canvas_manager,
+    ):
+        fetcher = Mock()
+        fetcher.get_package_top_hash.return_value = "abc123"
+        fetcher.get_package_metadata.return_value = {}
+        fetcher.get_package_user_metadata.return_value = {"Experiment_ID": "EXP1", "ELN_Entry": ["EXP2"]}
+        mock_fetcher_class.return_value = fetcher
+
+        query = Mock()
+        query.find_unique_packages.return_value = {"packages": []}
+        mock_query_class.return_value = query
+        mock_canvas_manager.return_value = Mock()
+
+        refresh_canvas_for_package_event(
+            "ale/raw/data1",
+            "abc123",
+            config=mock_config,
+            benchling_factory=lambda: benchling_client,
+        )
+
+    assert query.find_unique_packages.call_args_list == [
+        call(key="display_id", value="EXP1"),
+        call(key="display_id", value="EXP2"),
+    ]
