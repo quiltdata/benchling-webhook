@@ -4,7 +4,8 @@ This module provides an alternative to PackageSearcher that queries
 the Athena database directly instead of using Elasticsearch via quilt3.search().
 
 Responsibilities:
-- Query Athena's {bucket}_packages-view (parquet-backed) or Iceberg manifest tables
+- Query the stack-wide package tables, or else Athena's {bucket}_packages-view
+  (parquet-backed) or Iceberg manifest tables
 - Search for packages by metadata key-value pairs
 - Return Package instances matching the search criteria
 - Use RoleManager for cross-account Athena access
@@ -19,6 +20,15 @@ For Iceberg-backed bucketless search (v0.19.0+):
 - QUILT_ICEBERG_DATABASE environment variable with Iceberg Glue database name
   When set, bucketless mode uses a single Iceberg query instead of fanning out
   concurrent Athena queries.
+
+Stack-wide package tables:
+- QUILT_STACK_DATABASE environment variable with the Quilt stack's Glue database,
+  whose package_revision, package_tag and package_manifest tables hold every
+  bucket's packages, each row naming its bucket in ``registry`` (``s3://<bucket>``).
+  When set, every search reads these tables in one query, filtered to the
+  configured bucket if there is one, and metadata keys keep the case the
+  manifest writes. The Quilt stack sets it and grants the integration's role
+  read access; without it the per-bucket tables above are read.
 
 RO-Crate linking (v0.20.0+):
 - Callers may also pass an ``array_key`` (the canvas passes ``ELN_ENTRY_KEY``) to
@@ -55,6 +65,9 @@ _PACKAGES_VIEW_SUFFIX = "_packages-view"
 # line and a Browse button for each linked package, so the list stays bounded.
 _PACKAGES_VIEW_LIMIT = 100
 
+# A stack-wide package table's `registry` value is this prefix and the bucket name.
+_REGISTRY_PREFIX = "s3://"
+
 _METADATA_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # Package-metadata key where the Quilt RO-Crate profile records the notebook
@@ -88,6 +101,7 @@ class PackageQuery:
         workgroup: Optional[str] = None,
         config: Optional["Config"] = None,
         iceberg_database: Optional[str] = None,
+        stack_database: Optional[str] = None,
     ):
         """Initialize Athena query client.
 
@@ -104,6 +118,9 @@ class PackageQuery:
                 When set and bucket is empty (bucketless), uses Iceberg manifest tables
                 for single-query search instead of concurrent fanout across _packages-view
                 tables. Overrides config.quilt_iceberg_database if provided.
+            stack_database: Optional Glue database of the stack-wide package tables
+                (defaults to config.quilt_stack_database, then QUILT_STACK_DATABASE).
+                When set, every search reads these tables instead of the per-bucket ones.
         """
         self.bucket = bucket
         self.catalog_url = catalog_url
@@ -120,6 +137,10 @@ class PackageQuery:
             iceberg_database
             or (config.quilt_iceberg_database if config else "")
             or os.getenv("QUILT_ICEBERG_DATABASE", "")
+        )
+
+        self.stack_database = (
+            stack_database or (config.quilt_stack_database if config else "") or os.getenv("QUILT_STACK_DATABASE", "")
         )
 
         # Initialize RoleManager for cross-account access
@@ -155,6 +176,7 @@ class PackageQuery:
             "Initialized PackageQuery",
             database=self.database,
             iceberg_database=self.iceberg_database or "(not configured)",
+            stack_database=self.stack_database or "(not configured)",
             bucket=bucket,
             catalog=catalog_url,
             region=self.region,
@@ -349,6 +371,13 @@ class PackageQuery:
 
         if not access_denied:
             return error_msg
+
+        if self.stack_database:
+            return (
+                "AWS access denied while searching for linked packages. Please check the task role's "
+                f"permissions for Athena workgroup '{self.workgroup}' and its Glue and Lake Formation "
+                f"access to stack database '{self.stack_database}'."
+            )
 
         if operation.lower() == "gettables" or "get_tables" in lowered or "glue" in lowered:
             return (
@@ -719,6 +748,162 @@ class PackageQuery:
             },
         }
 
+    # ------------------------------------------------------------------
+    # Stack-wide package tables: one query over every bucket of the stack
+    # ------------------------------------------------------------------
+
+    def _stack_table(self, table: str) -> str:
+        return f'"{self.stack_database}"."{table}"'
+
+    def _registry_filter(self, column: str) -> str:
+        """Condition to AND onto a stack-table query: the configured bucket's rows, or none when bucketless."""
+        if not self.bucket:
+            return ""
+        return f"AND {column} = {self._sql_string_literal(_REGISTRY_PREFIX + self.bucket)}"
+
+    @staticmethod
+    def _bucket_of(registry: Optional[str]) -> str:
+        return (registry or "").removeprefix(_REGISTRY_PREFIX)
+
+    def _build_stack_unique_query(self, key: str, value: str, array_key: Optional[str] = None) -> str:
+        """Each bucket's packages whose latest revision matches, at most _PACKAGES_VIEW_LIMIT a bucket.
+
+        Ranked as the _packages-view search ranks them: packages linked by ``key``
+        ahead of those matched only through ``array_key``, then by name.
+        """
+        predicate = self._metadata_match_predicate("m.metadata", key, value, array_key)
+        order_by = "t.pkg_name"
+        if array_key:
+            key_match = self._metadata_match_predicate("m.metadata", key, value)
+            order_by = f"CASE WHEN {key_match} THEN 0 ELSE 1 END, t.pkg_name"
+        return f"""
+        SELECT registry, pkg_name, top_hash, message, user_meta
+        FROM (
+            SELECT
+                t.registry,
+                t.pkg_name,
+                t.top_hash,
+                m.message,
+                m.metadata AS user_meta,
+                row_number() OVER (PARTITION BY t.registry ORDER BY {order_by}) AS match_rank
+            FROM {self._stack_table("package_tag")} t
+            JOIN {self._stack_table("package_manifest")} m
+                ON m.registry = t.registry
+                AND m.top_hash = t.top_hash
+            WHERE t.tag_name = 'latest'
+                {self._registry_filter("t.registry")}
+                AND {predicate}
+        ) matches
+        WHERE match_rank <= {_PACKAGES_VIEW_LIMIT}
+        ORDER BY registry, match_rank
+        """
+
+    def _find_unique_packages_in_stack(
+        self, key: str, value: str, array_key: Optional[str] = None, pinned: bool = False
+    ) -> Dict[str, Any]:
+        rows = self._execute_query(self._build_stack_unique_query(key, value, array_key), timeout=60)
+        self.logger.info("Stack package tables query completed", row_count=len(rows))
+
+        package_info: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            bucket = self._bucket_of(row.get("registry"))
+            pkg_name = row["pkg_name"]
+            composite_key = f"{bucket}/{pkg_name}"
+            if composite_key in package_info:
+                continue
+            package_info[composite_key] = {
+                "bucket": bucket,
+                "pkg_name": pkg_name,
+                "versions": [],
+                "metadata": self._parse_user_meta(row.get("user_meta"), pkg_name=pkg_name, key=key, value=value),
+                "message": row.get("message"),
+                "top_hash": row.get("top_hash"),
+            }
+
+        packages = [
+            Package(
+                catalog_base_url=self.catalog_url,
+                bucket=info["bucket"],
+                package_name=info["pkg_name"],
+                metadata=info["metadata"],
+                top_hash=info["top_hash"] if pinned else None,
+            )
+            for info in sorted(package_info.values(), key=lambda i: (i["bucket"], i["pkg_name"]))
+        ]
+        return {
+            "packages": packages,
+            "results": {"rows": rows, "package_info": package_info, "errors": {}},
+        }
+
+    def _build_related_stack_query(
+        self,
+        prefix: str,
+        own_package_name: str,
+        key: str,
+        value: str,
+        fetch_limit: int,
+        array_key: Optional[str] = None,
+    ) -> str:
+        """A bounded newest-first related-package query over the stack-wide tables."""
+        linked = self._metadata_match_predicate("m.metadata", key, value, array_key)
+        prefix_pattern = self._package_prefix_pattern(prefix)
+        own_literal = self._sql_string_literal(own_package_name)
+        return f"""
+        WITH latest AS (
+            SELECT t.registry, t.pkg_name, t.top_hash, m.message, m.metadata AS user_meta
+            FROM {self._stack_table("package_tag")} t
+            JOIN {self._stack_table("package_manifest")} m
+                ON m.registry = t.registry
+                AND m.top_hash = t.top_hash
+            WHERE t.tag_name = 'latest'
+                {self._registry_filter("t.registry")}
+                AND t.pkg_name LIKE {prefix_pattern} ESCAPE '\\'
+                AND t.pkg_name <> {own_literal}
+                AND NOT COALESCE({linked}, FALSE)
+                AND json_extract_scalar(m.metadata, '$.entry_id') IS NULL
+        ),
+        revision_times AS (
+            SELECT r.registry, r.pkg_name, r.top_hash, max(r.timestamp) AS modified
+            FROM {self._stack_table("package_revision")} r
+            WHERE r.pkg_name LIKE {prefix_pattern} ESCAPE '\\'
+                {self._registry_filter("r.registry")}
+            GROUP BY r.registry, r.pkg_name, r.top_hash
+        )
+        SELECT
+            latest.registry,
+            latest.pkg_name,
+            latest.top_hash,
+            latest.message,
+            latest.user_meta,
+            CAST(CAST(to_unixtime(revision_times.modified) AS BIGINT) AS VARCHAR) AS modified_at
+        FROM latest
+        LEFT JOIN revision_times
+            ON latest.registry = revision_times.registry
+            AND latest.pkg_name = revision_times.pkg_name
+            AND latest.top_hash = revision_times.top_hash
+        ORDER BY revision_times.modified DESC NULLS LAST, latest.pkg_name, latest.registry
+        LIMIT {fetch_limit}
+        """
+
+    def _find_related_packages_in_stack(
+        self,
+        prefix: str,
+        own_package_name: str,
+        key: str,
+        value: str,
+        fetch_limit: int,
+        array_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        rows = self._execute_query(
+            self._build_related_stack_query(prefix, own_package_name, key, value, fetch_limit, array_key=array_key),
+            timeout=60,
+        )
+        packages = [self._related_package_from_row(row, self._bucket_of(row.get("registry"))) for row in rows]
+        return {
+            "packages": self._ordered_related_packages(packages, fetch_limit),
+            "results": {"rows": rows, "errors": {}},
+        }
+
     @staticmethod
     def _sql_string_literal(value: str) -> str:
         """Quote a value for use as an Athena string literal."""
@@ -1008,7 +1193,16 @@ class PackageQuery:
             if array_key:
                 self._validate_metadata_key(array_key)
             fetch_limit = self._related_fetch_limit(page_number, page_size)
-            if self.iceberg_database:
+            if self.stack_database:
+                result = self._find_related_packages_in_stack(
+                    prefix,
+                    own_package_name,
+                    key,
+                    value,
+                    fetch_limit,
+                    array_key=array_key,
+                )
+            elif self.iceberg_database:
                 result = self._find_related_packages_in_iceberg(
                     prefix,
                     own_package_name,
@@ -1067,9 +1261,11 @@ class PackageQuery:
         is given, packages whose ``array_key`` list contains ``value`` also match;
         a package that matches both ways is returned once.
 
-        When in bucketless mode (bucket is empty) and an Iceberg database is
-        configured, uses a single-query Iceberg UNION ALL instead of concurrent
-        fanout across _packages-view tables.
+        With a stack database configured, reads the stack-wide package tables
+        instead, in one query, filtered to the configured bucket if there is one.
+        Otherwise, when in bucketless mode (bucket is empty) and an Iceberg
+        database is configured, uses a single-query Iceberg UNION ALL instead of
+        concurrent fanout across _packages-view tables.
 
         Args:
             key: Metadata key to search for (e.g., "entry_id", "id", "display_id")
@@ -1108,10 +1304,14 @@ class PackageQuery:
                 value=value,
                 bucket=self.bucket or "(bucketless)",
                 iceberg_database=self.iceberg_database or "(not configured)",
+                stack_database=self.stack_database or "(not configured)",
             )
 
-            # Bucketless with Iceberg: single-query path (fastest)
-            if not self.bucket and self.iceberg_database:
+            # Stack-wide tables: one query, with or without a bucket
+            if self.stack_database:
+                result = self._find_unique_packages_in_stack(key, value, array_key=array_key, pinned=pinned)
+            # Bucketless with Iceberg: single-query path
+            elif not self.bucket and self.iceberg_database:
                 result = self._find_unique_packages_in_iceberg(key, value, array_key=array_key, pinned=pinned)
             # Bucketless without Iceberg: concurrent fanout (legacy fallback)
             elif not self.bucket:

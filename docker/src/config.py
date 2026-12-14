@@ -54,6 +54,7 @@ class Config:
     auto_packaging: bool = True
     quilt_write_role_arn: str = ""
     quilt_iceberg_database: str = ""
+    quilt_stack_database: str = ""
 
     # Secret fetching infrastructure (not the secrets themselves)
     _benchling_secret_name: str = ""
@@ -104,6 +105,10 @@ class Config:
         # When set, bucketless mode searches Iceberg manifest tables instead of
         # fanning out concurrent Athena queries against _packages-view tables.
         self.quilt_iceberg_database = os.getenv("QUILT_ICEBERG_DATABASE", "")
+
+        # Optional Glue database of the Quilt stack's stack-wide package tables.
+        # When set, package searches read these tables instead of the per-bucket ones.
+        self.quilt_stack_database = os.getenv("QUILT_STACK_DATABASE", "")
 
         # Optional Quilt service configuration (v0.8.0+)
         # Used by PackageQuery for Athena queries
