@@ -1349,3 +1349,26 @@ class TestStackPackageTables:
         sql = query._execute_query.call_args.args[0]
         assert "t.registry = 's3://editable-bucket'" in sql
         assert "r.registry = 's3://editable-bucket'" in sql
+
+    def test_related_pages_neither_repeat_nor_skip_packages_written_in_one_second(self):
+        """modified_at keeps the revision's full timestamp, so re-sorting a longer prefix keeps the SQL order."""
+        query = self._query()
+        rows = [  # SQL order: newest first by the full timestamp
+            {"registry": "s3://b", "pkg_name": name, "top_hash": name, "user_meta": "{}", "modified_at": ts}
+            for name, ts in [
+                ("lab/c", "2026-12-01 10:00:00.900000"),
+                ("lab/b", "2026-12-01 10:00:00.500000"),
+                ("lab/a", "2026-12-01 10:00:00.100000"),
+            ]
+        ]
+        query._execute_query = Mock(side_effect=lambda sql, timeout: rows[: int(sql.split("LIMIT")[-1])])
+
+        shown = [
+            package.package_name
+            for page in range(3)
+            for package in query.find_related_packages("lab", "lab/x", "experiment_id", "X", page, 1)["packages"]
+        ]
+
+        sql = query._execute_query.call_args.args[0]
+        assert "revision_times.modified AS modified_at" in sql
+        assert shown == ["lab/c", "lab/b", "lab/a"]

@@ -875,7 +875,7 @@ class PackageQuery:
             latest.top_hash,
             latest.message,
             latest.user_meta,
-            CAST(CAST(to_unixtime(revision_times.modified) AS BIGINT) AS VARCHAR) AS modified_at
+            revision_times.modified AS modified_at
         FROM latest
         LEFT JOIN revision_times
             ON latest.registry = revision_times.registry
