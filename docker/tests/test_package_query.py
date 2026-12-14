@@ -1236,7 +1236,8 @@ class TestStackPackageTables:
         assert '"quilt__stack"."package_tag" t' in sql
         assert '"quilt__stack"."package_manifest" m' in sql
         assert "t.tag_name = 'latest'" in sql
-        assert "json_extract_scalar(m.metadata, '$.Experiment_ID') = 'EXP-1'" in sql
+        assert "lower(k) = 'experiment_id'" in sql
+        assert "json_extract_scalar(v, '$') = 'EXP-1'" in sql
         assert "t.registry = " not in sql
         assert [(p.bucket, p.package_name) for p in result["packages"]] == [
             ("bucket-a", "lab/pkg-a"),
@@ -1259,16 +1260,17 @@ class TestStackPackageTables:
         assert "latest.registry = revision_times.registry" in related_sql
         assert "GROUP BY r.registry, r.pkg_name, r.top_hash" in related_sql
 
-    def test_configured_bucket_filters_by_its_registry(self):
+    def test_with_a_bucket_the_linked_search_reads_its_packages_view(self):
+        """The view reads S3 directly, so a canvas redrawn on a push shows the package at once."""
         query = self._query(bucket="lab-bucket")
-        query._execute_query = Mock(
-            return_value=[{"registry": "s3://lab-bucket", "pkg_name": "lab/pkg", "top_hash": "h", "user_meta": "{}"}]
-        )
+        query._execute_query = Mock(return_value=[{"pkg_name": "lab/pkg", "top_hash": "h", "user_meta": "{}"}])
 
-        result = query.find_unique_packages("experiment_id", "EXP-1")
+        result = query.find_unique_packages("Experiment_ID", "EXP-1")
 
         sql = query._execute_query.call_args.args[0]
-        assert "t.registry = 's3://lab-bucket'" in sql
+        assert '"test_db"."lab-bucket_packages-view"' in sql
+        assert "quilt__stack" not in sql
+        assert "json_extract_scalar(user_meta, '$.experiment_id') = 'EXP-1'" in sql
         assert [(p.bucket, p.package_name) for p in result["packages"]] == [("lab-bucket", "lab/pkg")]
 
     def test_unique_search_keeps_the_per_bucket_limit_and_key_first_order(self):
@@ -1279,12 +1281,14 @@ class TestStackPackageTables:
 
         sql = query._execute_query.call_args.args[0]
         assert "PARTITION BY t.registry" in sql
-        assert (
-            "ORDER BY CASE WHEN (json_extract_scalar(m.metadata, '$.experiment_id') = 'EXP-1') "
-            "THEN 0 ELSE 1 END, t.pkg_name" in sql
+        key_match = (
+            "(any_match(map_values(map_filter(TRY_CAST(TRY(json_parse(m.metadata)) AS MAP(VARCHAR, JSON)), "
+            "(k, v) -> lower(k) = 'experiment_id')), v -> json_extract_scalar(v, '$') = 'EXP-1'))"
         )
+        assert f"ORDER BY CASE WHEN {key_match} THEN 0 ELSE 1 END, t.pkg_name" in sql
         assert "match_rank <= 100" in sql
-        assert "json_array_contains(json_extract(m.metadata, '$.eln_entry'), 'EXP-1')" in sql
+        assert "lower(k) = 'eln_entry'" in sql
+        assert "json_array_contains(v, 'EXP-1')" in sql
 
     def test_a_package_is_listed_once_per_bucket(self):
         query = self._query()
@@ -1296,7 +1300,7 @@ class TestStackPackageTables:
         assert len(result["packages"]) == 1
 
     def test_pinned_search_carries_top_hash(self):
-        query = self._query(bucket="lab-bucket")
+        query = self._query()
         row = {"registry": "s3://lab-bucket", "pkg_name": "lab/data", "top_hash": "abc123", "user_meta": "{}"}
         query._execute_query = Mock(return_value=[row])
 
@@ -1329,7 +1333,8 @@ class TestStackPackageTables:
         assert "t.pkg_name LIKE 'ale\\_team/%' ESCAPE '\\'" in sql
         assert "t.pkg_name <> 'ale_team/EXP1'" in sql
         assert "NOT COALESCE" in sql
-        assert "json_array_contains(json_extract(m.metadata, '$.eln_entry'), 'EXP1')" in sql
+        assert "lower(k) = 'eln_entry'" in sql
+        assert "json_array_contains(v, 'EXP1')" in sql
         assert "json_extract_scalar(m.metadata, '$.entry_id') IS NULL" in sql
         assert "ORDER BY revision_times.modified DESC NULLS LAST" in sql
         assert "LIMIT 6" in sql
@@ -1349,6 +1354,32 @@ class TestStackPackageTables:
         sql = query._execute_query.call_args.args[0]
         assert "t.registry = 's3://editable-bucket'" in sql
         assert "r.registry = 's3://editable-bucket'" in sql
+
+    def test_related_search_excludes_linked_packages_by_a_key_in_any_case(self):
+        query = self._query()
+        query._execute_query = Mock(return_value=[])
+
+        query.find_related_packages("lab", "lab/EXP1", "Experiment_ID", "EXP1", array_key=ELN_ENTRY_KEY)
+
+        sql = query._execute_query.call_args.args[0]
+        assert "TRY_CAST(TRY(json_parse(m.metadata)) AS MAP(VARCHAR, JSON))" in sql
+        assert "lower(k) = 'experiment_id'" in sql
+        assert "lower(k) = 'eln_entry'" in sql
+        assert "Experiment_ID" not in sql
+
+    def test_per_bucket_iceberg_tables_are_searched_by_the_key_lowercased(self):
+        """The per-bucket tables lowercase every key, so a key configured with capitals still matches."""
+        query = self._query()
+        query.stack_database = ""
+        query._list_iceberg_manifest_buckets = Mock(return_value=["lab-bucket"])
+        query._execute_query = Mock(return_value=[])
+
+        query.find_unique_packages("Experiment_ID", "EXP1", array_key=ELN_ENTRY_KEY)
+
+        sql = query._execute_query.call_args.args[0]
+        assert '"iceberg_db"."lab-bucket_package_manifest"' in sql
+        assert "json_extract_scalar(m.metadata, '$.experiment_id') = 'EXP1'" in sql
+        assert "Experiment_ID" not in sql
 
     def test_related_pages_neither_repeat_nor_skip_packages_written_in_one_second(self):
         """modified_at keeps the revision's full timestamp, so re-sorting a longer prefix keeps the SQL order."""
