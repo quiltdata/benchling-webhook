@@ -454,7 +454,7 @@ class TestClientSecretLogMasking:
     def test_mask_secret_shows_first_and_last_four(self):
         from src.secrets_manager import mask_secret
 
-        assert mask_secret("REDACTEDfXYZabcd1234") == "6NUP…1234"
+        assert mask_secret("REDACTEDfXYZabcd1234") == "REDA…1234"
         assert mask_secret("short") == "*****"
 
     @staticmethod

@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- When the Quilt stack passes `QUILT_STACK_DATABASE`, linked-package and **View Related** searches read its stack-wide package tables in one Athena query, filtered to the package bucket when one is configured, and match metadata keys in the case the manifest writes them, where the per-bucket tables lowercase every key. Without `QUILT_STACK_DATABASE`, as in a standalone deployment, the per-bucket tables are searched as before (#437)
+
 ## [0.22.4] - 2026-11-06
 
 ### Changed
