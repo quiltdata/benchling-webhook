@@ -24,7 +24,7 @@
 # BASE STAGE: Shared base image for both builder and runtime stages
 # ============================================================================
 ARG TARGETARCH
-FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261027.0@sha256:bd4d8e966a81ff14270ac22529aae73dc68e7c12e6aa05d9020f3e5a56ab602d AS base
+FROM public.ecr.aws/amazonlinux/amazonlinux:2027.0.20261218.3@sha256:203c725c5d6cb7a883fbac7dab13ceaa5b738eb4e9bb884353b8abb064f7b52f AS base
 ARG TARGETARCH
 
 # ============================================================================
